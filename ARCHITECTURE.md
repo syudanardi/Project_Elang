@@ -2,6 +2,8 @@
 
 E-commerce platform for an offline PVC store (pipes, doors, roof) with unified inventory across online sales and in-store transactions.
 
+**Architecture decision:** **Next.js monolith** — customer site, admin dashboard, API routes, and server logic in a single codebase and deployment. No separate NestJS API for MVP or v1.
+
 ---
 
 ## 1. High-level overview
@@ -19,10 +21,11 @@ flowchart TB
         SESSION["Session / JWT<br/>(httpOnly cookies)"]
     end
 
-    subgraph API["Backend API"]
-        REST["REST API / Next.js API routes"]
+    subgraph Monolith["Next.js monolith (server)"]
+        REST["API routes + Server Actions"]
         RBAC["Role middleware<br/>customer | admin | staff"]
         INV_SVC["Inventory service<br/>(single source of truth)"]
+        LIB["lib/ — Prisma, Xendit, email<br/>(never sent to browser)"]
     end
 
     subgraph Data["Data layer"]
@@ -44,7 +47,8 @@ flowchart TB
     ADMIN_AUTH --> SESSION
     REST --> RBAC
     REST --> INV_SVC
-    INV_SVC --> PG
+    INV_SVC --> LIB
+    LIB --> PG
     REST --> PG
     REST --> REDIS
     REST --> S3
@@ -55,21 +59,23 @@ flowchart TB
 
 ---
 
-## 2. Tech stack
+## 2. Tech stack (monolith)
 
 | Layer | Choice | Notes |
 |-------|--------|-------|
-| Frontend | Next.js 15 (App Router) + TypeScript | Customer site + admin in one codebase |
+| **App** | Next.js 15 (App Router) + TypeScript | Single deploy: store UI, admin UI, API routes, Server Actions |
 | UI | Tailwind CSS + shadcn/ui | Catalogue, cart, POS-lite, dashboards |
-| Backend | Next.js API routes (MVP) → NestJS (optional later) | Start simple; split if integrations grow |
+| Backend | Next.js API routes + Server Actions + Server Components | Business logic in `lib/`; no separate API server |
 | Database | PostgreSQL | Orders, users, inventory, analytics |
-| ORM | Prisma | Migrations, type-safe queries |
+| ORM | Prisma | Server-only; never imported from `"use client"` code |
 | Cache | Redis | Guest carts, session store, low-stock alert cache |
 | Auth | Auth.js (NextAuth) | Google OAuth (customers); credentials (admin) |
 | Payments | Xendit | Virtual Account (bank transfer), QRIS |
 | Email | Resend or Nodemailer + SMTP | Order & payment notifications |
 | Images | Cloudinary or S3-compatible storage | Product photos |
 | Hosting | Vercel + Railway/Supabase | Low ops for small business |
+
+A monolith does **not** expose backend source files to the public. The repo is one project for developers; at runtime Next.js runs server code on the server and sends only HTML, client JS, and API **responses** to the browser. See **§11 Security model (monolith)**.
 
 ---
 
@@ -405,15 +411,150 @@ StockMovement
 
 ---
 
-## 11. Security
+## 11. Security model (monolith)
 
-- HTTPS; httpOnly secure cookies for sessions
-- RBAC on all admin and inventory endpoints
-- Xendit webhook signature verification; idempotent webhook handler
-- Stock mutations only via Inventory service inside DB transactions
-- Validate stock server-side at checkout and offline sale (never trust UI alone)
-- Audit: `createdByAdminId` on offline sales, adjustments, and restocks
-- Rate-limit admin login and webhook endpoints
+### 11.1 What runs where
+
+One repository does not mean everything is public. Next.js separates **server** and **client** at build and runtime.
+
+```mermaid
+flowchart TB
+    subgraph Public["Public — user browser"]
+        HTML["HTML from Server Components"]
+        CLIENT_JS["Client JS bundle<br/>(\"use client\" components only)"]
+        STATIC["public/ assets"]
+    end
+
+    subgraph Private["Private — Node server only"]
+        API["app/api/** route handlers"]
+        SA["Server Actions (\"use server\")"]
+        RSC["Server Components (render on server)"]
+        LIB["lib/** — inventory, xendit, db, email"]
+        PRISMA["Prisma + DATABASE_URL"]
+        SECRETS["Secrets in process.env<br/>(no NEXT_PUBLIC_ prefix)"]
+    end
+
+    Public -->|HTTP only| API
+    Public -->|HTTP only| SA
+    API --> LIB
+    SA --> LIB
+    RSC --> LIB
+```
+
+| Code location | Downloaded as source? | Callable over HTTP? |
+|---------------|----------------------|---------------------|
+| `app/api/**`, Server Actions | No | Yes — endpoints are public URLs; auth protects sensitive ones |
+| `lib/**`, Prisma, Xendit client | No | No — runs only on server |
+| Server Components | No (HTML output only) | N/A |
+| `"use client"` components + imports | Yes (minified JS bundle) | N/A |
+| `public/**` | Yes (by design) | Yes |
+
+Attackers can **call** your APIs and **read client JS** — the same as any web app. They cannot **download** `lib/inventory` or `.ts` server files from the repo.
+
+### 11.2 Server / client boundaries
+
+**Server-only (never import from `"use client"` files):**
+
+- `lib/inventory/**` — stock mutations, low-stock checks
+- `lib/xendit/**` — payment creation, webhook verification
+- `lib/db/**` — Prisma client
+- `lib/email/**`
+- Any file using `DATABASE_URL`, `XENDIT_SECRET_KEY`, `AUTH_SECRET`
+
+**Rules:**
+
+1. Add `import "server-only"` at the top of sensitive `lib/` modules — build fails if a client component imports them.
+2. Default to **Server Components** in `app/`; add `"use client"` only for interactivity (cart qty, forms, charts).
+3. Never put secrets, price validation-only logic, or role checks **only** in client code — always re-validate on the server.
+4. Admin and checkout mutations go through **Server Actions** or **`app/api/**`** that call `lib/` services — not direct Prisma from the browser.
+
+```text
+Browser  →  Server Action / API route  →  lib/inventory  →  Prisma  →  PostgreSQL
+                ↑
+         auth + RBAC here (always)
+```
+
+### 11.3 Environment variables & secrets
+
+| Variable type | Prefix | Example | In client bundle? |
+|---------------|--------|---------|-------------------|
+| Secret | none | `DATABASE_URL`, `XENDIT_SECRET_KEY`, `AUTH_SECRET` | Never |
+| Server-only config | none | `ADMIN_EMAILS`, webhook token | Never |
+| Public config | `NEXT_PUBLIC_` | `NEXT_PUBLIC_SITE_URL` | Yes — only non-sensitive values |
+
+- Store secrets in hosting env (Vercel/Railway), not in git.
+- `.env.local` in `.gitignore`; provide `.env.example` with keys only, no real values.
+
+### 11.4 Authentication & authorization
+
+**Sessions**
+
+- Auth.js with **httpOnly**, **Secure**, **SameSite** cookies in production.
+- HTTPS everywhere.
+
+**Separate login paths**
+
+| Path | Provider | Role assigned |
+|------|----------|---------------|
+| `/login` | Google OAuth | `CUSTOMER` only — never promote to admin here |
+| `/admin/login` | Credentials (email + password) or Google with allowlist | `ADMIN` or `STAFF` |
+
+**Defense in depth (both required)**
+
+1. **Middleware** — `middleware.ts` blocks unauthenticated or wrong-role access to `/admin/**`.
+2. **Server-side on every mutation** — each Server Action and API route re-checks session + role before inventory, orders, or analytics.
+
+Optional later: Google admin login with env allowlist (`ADMIN_EMAILS`) or domain restriction — still assign role only on `/admin/login`, never on customer login.
+
+**Customer data isolation**
+
+- Orders and analytics for customers scoped by `session.user.id` — users cannot pass another user’s ID and read their orders.
+
+### 11.5 API, webhooks & payments
+
+**Xendit webhook** (`POST /api/webhooks/xendit`)
+
+- Verify webhook signature (or callback token) on every request.
+- Handler must be **idempotent** — duplicate `PAID` events must not double-deduct stock or double-send email.
+- Never mark an order paid based on client redirect or frontend callback alone.
+
+**Public catalogue APIs**
+
+- Read-only product/list endpoints may be public; do not leak internal fields (cost price, supplier notes, if added later).
+
+**Rate limiting**
+
+- Admin login, checkout creation, and webhook endpoints — limit abuse (e.g. Upstash Redis or middleware-based limits).
+
+### 11.6 Business logic & data integrity
+
+- **Stock** — all changes via Inventory service inside DB transactions; server validates `stock >= qty` at checkout and offline sale.
+- **Pricing** — unit prices read from DB on server at order creation; snapshot on `OrderItem` — never trust cart prices from the client.
+- **Audit** — `createdByAdminId` on offline sales, restocks, and adjustments.
+- **Uploads** — product images: validate type/size; store in object storage, not arbitrary paths on disk.
+
+### 11.7 Production hardening
+
+- Generic error messages to clients; log details server-side only.
+- Disable or restrict **client source maps** in production.
+- Keep dependencies updated; run `npm audit` in CI.
+- Security headers via `next.config` (e.g. `X-Frame-Options`, `X-Content-Type-Options`).
+- CORS: same-origin for browser → API in monolith (no wide `*` on admin routes).
+
+### 11.8 Security checklist
+
+| # | Requirement |
+|---|-------------|
+| 1 | HTTPS + secure session cookies |
+| 2 | `server-only` on `lib/db`, `lib/inventory`, `lib/xendit`, `lib/email` |
+| 3 | No secrets in `NEXT_PUBLIC_*` or `"use client"` files |
+| 4 | Middleware + server-side RBAC on all `/admin/**` and inventory mutations |
+| 5 | Customer login never assigns `ADMIN` / `STAFF` |
+| 6 | Xendit webhook signature verification + idempotent handler |
+| 7 | Stock and price validated server-side; Inventory service for all stock changes |
+| 8 | Rate limits on login, checkout, webhooks |
+| 9 | Audit fields on admin inventory actions |
+| 10 | Production: no stack traces in API responses; minimal client source maps |
 
 ---
 
@@ -448,13 +589,18 @@ src/
     store/
     admin/
   lib/
-    inventory/                 # Inventory service (stock mutations, alerts)
-    xendit/
-    email/
-    db/
+    inventory/                 # server-only — stock mutations, alerts
+    xendit/                      # server-only — payments, webhook verify
+    email/                       # server-only
+    db/                          # server-only — Prisma client
+  middleware.ts                # Auth + RBAC for /admin/**
   prisma/
     schema.prisma
 ```
+
+All files under `lib/` that touch the database or secrets must include `import "server-only"`.
+
+---
 
 ---
 
@@ -476,6 +622,7 @@ Phases 2–3 before 4 ensure stock logic is correct before online payments go li
 
 ## 14. Future extensions (out of MVP)
 
+- Split to standalone API (e.g. NestJS) only if needed: mobile app, heavy background jobs, or dedicated backend team — not required for security
 - Barcode scanner for offline sales
 - Multi-warehouse / store locations
 - Staff shifts and cash drawer reconciliation
