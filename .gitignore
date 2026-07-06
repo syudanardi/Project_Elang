@@ -10,6 +10,7 @@
 
 # testing
 /coverage
+/video_evidence
 
 # next.js
 /.next/
